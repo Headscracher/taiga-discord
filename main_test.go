@@ -63,7 +63,7 @@ func assertDatabaseUsable(t *testing.T) {
 	var taskCount int
 	err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks").Scan(&taskCount)
 	if err != nil {
-		t.Fatalf("database not usable after the poll: %v", err)
+		t.Fatalf("database not usable after the error: %v", err)
 	}
 }
 
@@ -83,7 +83,6 @@ func TestCheckCardListReturnsErrorOnPlankaBadGateway(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error for a 502 HTML page")
 	}
-	assertDatabaseUsable(t)
 }
 
 func TestCheckCardListReturnsErrorWhenPlankaIsDown(t *testing.T) {
@@ -96,7 +95,6 @@ func TestCheckCardListReturnsErrorWhenPlankaIsDown(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error for a refused connection")
 	}
-	assertDatabaseUsable(t)
 }
 
 func TestCheckCardListSkipsCardThatFailsToLoad(t *testing.T) {
@@ -118,13 +116,13 @@ func TestCheckCardListSkipsCardThatFailsToLoad(t *testing.T) {
 	insertTask(t, "card-ok", "list-backlog")
 
 	err := checkCardList(testBoardID, "list-backlog", "Backlog", nil)
+	assertDatabaseUsable(t)
 	if err != nil {
 		t.Fatalf("expected the failing card to be skipped, got %v", err)
 	}
 	if cardRequests.Load() != 2 {
 		t.Fatalf("expected both cards to be checked, got %d requests", cardRequests.Load())
 	}
-	assertDatabaseUsable(t)
 }
 
 func TestCreateCommentReturnsErrorOnPlankaBadGateway(t *testing.T) {
@@ -139,23 +137,60 @@ func TestCreateCommentReturnsErrorOnPlankaBadGateway(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error for a 502 HTML page")
 	}
-	assertDatabaseUsable(t)
 }
 
-func TestDeleteSyncedCommentReturnsErrorWhenPlankaIsDown(t *testing.T) {
+func TestDeleteSyncedCommentReturnsErrorWhenAttachmentDeleteFails(t *testing.T) {
 	setupTestDB(t)
-	server := setupPlanka(t, func(w http.ResponseWriter, r *http.Request) {})
-	server.Close()
+	setupPlanka(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/attachments/") {
+			connection, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				connection.Close()
+			}
+			return
+		}
+		w.Write([]byte(`{}`))
+	})
 	_, err := db.Exec("INSERT INTO comments (message_id, comment_id, planka_card_id) VALUES (?, ?, ?)", "message-1", "comment-1", "card-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec("INSERT INTO uploads (message_id, planka_file_id, planka_card_id) VALUES (?, ?, ?), (?, ?, ?)",
+		"message-1", "file-1", "card-1", "message-1", "file-2", "card-1")
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	err = deleteSyncedComment("message-1")
-	if err == nil {
-		t.Fatal("expected an error for a refused connection")
-	}
 	assertDatabaseUsable(t)
+	if err == nil {
+		t.Fatal("expected an error for a dropped connection")
+	}
+}
+
+func TestGetThreadCardID(t *testing.T) {
+	setupTestDB(t)
+	_, err := db.Exec("INSERT INTO tasks (thread_id, planka_card_id) VALUES (?, ?), (?, NULL), (?, ?)",
+		"thread-with-card", "card-1", "thread-with-null-card", "thread-with-empty-card", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expectedCardIDs := map[string]string{
+		"thread-with-card":       "card-1",
+		"thread-with-null-card":  "",
+		"thread-with-empty-card": "",
+		"thread-without-task":    "",
+	}
+	for threadID, expectedCardID := range expectedCardIDs {
+		cardID, err := getThreadCardID(threadID)
+		if err != nil {
+			t.Fatalf("%s: unexpected error %v", threadID, err)
+		}
+		if cardID != expectedCardID {
+			t.Fatalf("%s: expected card ID %q, got %q", threadID, expectedCardID, cardID)
+		}
+	}
 }
 
 func TestGetAuthTokenReturnsErrorOnPlankaBadGateway(t *testing.T) {

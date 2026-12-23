@@ -171,16 +171,25 @@ func syncThreadName(s *discordgo.Session, t *discordgo.ThreadUpdate) error {
 	if !exists {
 		return nil
 	}
-	var cardID string
-	err = db.QueryRow("SELECT planka_card_id FROM tasks WHERE thread_id = ?", channel.ID).Scan(&cardID)
-	if errors.Is(err, sql.ErrNoRows) {
-		println("No card found")
-		return nil
-	}
+	cardID, err := getThreadCardID(channel.ID)
 	if err != nil {
 		return err
 	}
+	if cardID == "" {
+		println("No card found")
+		return nil
+	}
 	return updateCard(cardID, "", &t.Name, nil)
+}
+
+// Returns "" when the thread has no task, or its task has no card ID.
+func getThreadCardID(threadID string) (string, error) {
+	var cardID sql.NullString
+	err := db.QueryRow("SELECT planka_card_id FROM tasks WHERE thread_id = ?", threadID).Scan(&cardID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return cardID.String, err
 }
 
 func getBoardID(s *discordgo.Session, thread string) (string, error) {
@@ -449,13 +458,12 @@ func syncNewMessage(s *discordgo.Session, t *discordgo.MessageCreate) error {
 	}
 	// Check if this is the first message in the thread (thread starter message)
 	// We check if there's an existing task record for this thread
-	var existingCardID sql.NullString
-	err = db.QueryRow("SELECT planka_card_id FROM tasks WHERE thread_id = ?", channel.ID).Scan(&existingCardID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	existingCardID, err := getThreadCardID(channel.ID)
+	if err != nil {
 		return err
 	}
 
-	if existingCardID.String != "" {
+	if existingCardID != "" {
 		// Card exists from migration or previous creation - this is a comment
 		return createComment(boardID, t.Author.GlobalName, channel.ID, t.Message, t.Content, t.ID, t.Attachments)
 	}
@@ -796,13 +804,12 @@ type CommentCreateResponse struct {
 }
 
 func createComment(boardID string, user string, threadID string, message *discordgo.Message, content string, messageID string, attachments []*discordgo.MessageAttachment) error {
-	var cardID string
-	err := db.QueryRow("SELECT planka_card_id FROM tasks WHERE thread_id = ?", threadID).Scan(&cardID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
+	cardID, err := getThreadCardID(threadID)
 	if err != nil {
 		return err
+	}
+	if cardID == "" {
+		return nil
 	}
 
 	attachmentsMessage := ""
