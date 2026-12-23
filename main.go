@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -44,7 +45,7 @@ func main() {
 	boards := strings.Split(os.Getenv("PLANKA_BOARDS"), ",")
 	for _, board := range boards {
 		boardID := strings.TrimSpace(board)
-		channelID := os.Getenv( "ENV_" + boardID + "_CHANNEL_ID")
+		channelID := os.Getenv("ENV_" + boardID + "_CHANNEL_ID")
 		channelBoards[channelID] = boardID
 
 		var lists []List
@@ -54,7 +55,10 @@ func main() {
 		boardLists[boardID] = lists
 
 		// Verify lists exist in Planka
-		verifyLists(boardID)
+		err := verifyLists(boardID)
+		if err != nil {
+			panic(err)
+		}
 	}
 
 	discord, err := discordgo.New("Bot " + os.Getenv("DISCORD_TOKEN"))
@@ -101,30 +105,36 @@ type BoardDetailsResponse struct {
 	} `json:"included"`
 }
 
-func getBoardDetails(boardID string) BoardDetailsResponse {
-	authToken := getAuthToken()
+func getBoardDetails(boardID string) (BoardDetailsResponse, error) {
+	var boardDetails BoardDetailsResponse
+	authToken, err := getAuthToken()
+	if err != nil {
+		return boardDetails, err
+	}
 	req, err := http.NewRequest("GET", os.Getenv("PLANKA_URL")+"/api/boards/"+boardID, nil)
 	if err != nil {
-		panic(err)
+		return boardDetails, err
 	}
 	req.Header.Set("Authorization", "Bearer "+authToken)
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
-		panic(err)
+		return boardDetails, fmt.Errorf("get board %s: %w", boardID, err)
 	}
 	defer resp.Body.Close()
 
-	var boardDetails BoardDetailsResponse
 	err = json.NewDecoder(resp.Body).Decode(&boardDetails)
 	if err != nil {
-		panic(err)
+		return boardDetails, fmt.Errorf("decode board %s: %w", boardID, err)
 	}
-	return boardDetails
+	return boardDetails, nil
 }
 
-func verifyLists(boardID string) {
-	boardDetails := getBoardDetails(boardID)
+func verifyLists(boardID string) error {
+	boardDetails, err := getBoardDetails(boardID)
+	if err != nil {
+		return err
+	}
 
 	// Verify that configured list IDs exist
 	for i, configuredList := range boardLists[boardID] {
@@ -137,34 +147,49 @@ func verifyLists(boardID string) {
 			}
 		}
 		if !found {
-			panic(fmt.Sprintf("List ID %s not found in board %s", configuredList.ID, boardID))
+			return fmt.Errorf("list ID %s not found in board %s", configuredList.ID, boardID)
 		}
 	}
+	return nil
 }
 
 func changeTopicEvent(s *discordgo.Session, t *discordgo.ThreadUpdate) {
+	err := syncThreadName(s, t)
+	if err != nil {
+		log.Printf("Failed syncing name of thread %s: %v", t.ID, err)
+	}
+}
+
+func syncThreadName(s *discordgo.Session, t *discordgo.ThreadUpdate) error {
 	thread := t.ID
 	channel, err := s.Channel(thread)
 	if err != nil {
 		fmt.Println("Error getting channel: " + err.Error())
-		return
+		return nil
 	}
 	_, exists := channelBoards[channel.ParentID]
 	if !exists {
-		return
+		return nil
 	}
-	row, err := db.Query("SELECT planka_card_id FROM tasks WHERE thread_id = ?", channel.ID)
-	if !row.Next() {
-		println("No card found")
-		return
-	}
-	var cardID string
-	err = row.Scan(&cardID)
+	cardID, err := getThreadCardID(channel.ID)
 	if err != nil {
-		panic(err)
+		return err
 	}
-	row.Close()
-	updateCard(cardID, "", &t.Name, nil)
+	if cardID == "" {
+		println("No card found")
+		return nil
+	}
+	return updateCard(cardID, "", &t.Name, nil)
+}
+
+// Returns "" when the thread has no task, or its task has no card ID.
+func getThreadCardID(threadID string) (string, error) {
+	var cardID sql.NullString
+	err := db.QueryRow("SELECT planka_card_id FROM tasks WHERE thread_id = ?", threadID).Scan(&cardID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return cardID.String, err
 }
 
 func getBoardID(s *discordgo.Session, thread string) (string, error) {
@@ -180,136 +205,157 @@ func getBoardID(s *discordgo.Session, thread string) (string, error) {
 }
 
 func changeMessageEvent(s *discordgo.Session, m *discordgo.MessageUpdate) {
+	err := syncEditedMessage(s, m)
+	if err != nil {
+		log.Printf("Failed syncing edited message %s: %v", m.ID, err)
+	}
+}
+
+func syncEditedMessage(s *discordgo.Session, m *discordgo.MessageUpdate) error {
+	// Partial updates (e.g. embeds loading) can arrive without an author
+	if m.Author == nil {
+		return nil
+	}
 	boardID, err := getBoardID(s, m.ChannelID)
 	if err != nil {
-		return
+		return nil
 	}
 	attachments := ""
 	if len(m.Attachments) > 0 {
 		attachments = "\n\nAttachments:"
 	}
-	row, err := db.Query("SELECT planka_card_id FROM tasks WHERE message_id = ?", m.ID)
-	if row.Next() {
-		var cardID string
-		err = row.Scan(&cardID)
-		if err != nil {
-			panic(err)
-		}
-		row.Close()
+	var cardID string
+	err = db.QueryRow("SELECT planka_card_id FROM tasks WHERE message_id = ?", m.ID).Scan(&cardID)
+	if err == nil {
 		for _, attachment := range m.Attachments {
 			mdType := "["
 			if strings.HasPrefix(attachment.ContentType, "image") {
 				mdType = "!["
 			}
-			uploadedAttachment := attachFile(boardID, attachment, cardID, m.ID)
+			uploadedAttachment, err := attachFile(boardID, attachment, cardID, m.ID)
+			if err != nil {
+				return err
+			}
 			attachments += "\n" + mdType + attachment.Filename + "](" + uploadedAttachment + ")"
 		}
 		content := m.Content + attachments
-		updateCard(cardID, m.Author.GlobalName, nil, &content)
-		deleteUnusedAttachments(m.Attachments, cardID, m.ID)
-	} else {
-		row.Close()
-		row, err = db.Query("SELECT comment_id, planka_card_id FROM comments WHERE message_id = ?", m.ID)
-		if row.Next() {
-			var commentID string
-			var cardID string
-			err = row.Scan(&commentID, &cardID)
-			if err != nil {
-				panic(err)
-			}
-			row.Close()
-			for _, attachment := range m.Attachments {
-				mdType := "["
-				if strings.HasPrefix(attachment.ContentType, "image") {
-					mdType = "!["
-				}
-				uploadedAttachment := attachFile(boardID, attachment, cardID, m.ID)
-				attachments += "\n" + mdType + attachment.Filename + "](" + uploadedAttachment + ")"
-			}
-			updateComment(commentID, m.Message, attachments)
-			deleteUnusedAttachments(m.Attachments, cardID, m.ID)
+		err = updateCard(cardID, m.Author.GlobalName, nil, &content)
+		if err != nil {
+			return err
 		}
+		return deleteUnusedAttachments(m.Attachments, cardID, m.ID)
 	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	var commentID string
+	err = db.QueryRow("SELECT comment_id, planka_card_id FROM comments WHERE message_id = ?", m.ID).Scan(&commentID, &cardID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, attachment := range m.Attachments {
+		mdType := "["
+		if strings.HasPrefix(attachment.ContentType, "image") {
+			mdType = "!["
+		}
+		uploadedAttachment, err := attachFile(boardID, attachment, cardID, m.ID)
+		if err != nil {
+			return err
+		}
+		attachments += "\n" + mdType + attachment.Filename + "](" + uploadedAttachment + ")"
+	}
+	err = updateComment(commentID, m.Message, attachments)
+	if err != nil {
+		return err
+	}
+	return deleteUnusedAttachments(m.Attachments, cardID, m.ID)
 }
 
 func deleteMessageEvent(s *discordgo.Session, m *discordgo.MessageDelete) {
-	// Check if this is a comment that needs to be deleted from Planka
-	row, err := db.Query("SELECT comment_id, planka_card_id FROM comments WHERE message_id = ?", m.ID)
+	err := deleteSyncedComment(m.ID)
 	if err != nil {
-		panic(err)
+		log.Printf("Failed deleting comment of message %s: %v", m.ID, err)
 	}
-	if row.Next() {
-		var commentID string
-		var cardID string
-		err = row.Scan(&commentID, &cardID)
-		if err != nil {
-			panic(err)
-		}
-		row.Close()
+}
 
-		// Delete comment from Planka
-		authToken := getAuthToken()
-		req, err := http.NewRequest("DELETE", os.Getenv("PLANKA_URL")+"/api/comments/"+commentID, nil)
+func deleteSyncedComment(messageID string) error {
+	// Check if this is a comment that needs to be deleted from Planka
+	var commentID string
+	var cardID string
+	err := db.QueryRow("SELECT comment_id, planka_card_id FROM comments WHERE message_id = ?", messageID).Scan(&commentID, &cardID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	// Delete comment from Planka
+	authToken, err := getAuthToken()
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest("DELETE", os.Getenv("PLANKA_URL")+"/api/comments/"+commentID, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+authToken)
+	client := &http.Client{}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("delete comment %s: %w", commentID, err)
+	}
+	defer resp.Body.Close()
+
+	// Delete attachments from Planka first
+	attachRow, err := db.Query("SELECT id, planka_file_id FROM uploads WHERE message_id = ?", messageID)
+	if err != nil {
+		return err
+	}
+	var filesToDelete []FileToDelete
+	for attachRow.Next() {
+		var uploadID int
+		var plankaFileID string
+		err = attachRow.Scan(&uploadID, &plankaFileID)
 		if err != nil {
-			panic(err)
+			attachRow.Close()
+			return err
+		}
+		filesToDelete = append(filesToDelete, FileToDelete{
+			ID:           uploadID,
+			PlankaFileID: plankaFileID,
+		})
+	}
+	attachRow.Close()
+
+	// Delete each attachment from Planka
+	for _, fileToDelete := range filesToDelete {
+		req, err := http.NewRequest("DELETE", os.Getenv("PLANKA_URL")+"/api/attachments/"+fileToDelete.PlankaFileID, nil)
+		if err != nil {
+			return err
 		}
 		req.Header.Set("Authorization", "Bearer "+authToken)
 		client := &http.Client{}
 		resp, err := client.Do(req)
 		if err != nil {
-			panic(err)
+			return fmt.Errorf("delete attachment %s: %w", fileToDelete.PlankaFileID, err)
 		}
-		defer resp.Body.Close()
+		resp.Body.Close()
 
-		// Delete attachments from Planka first
-		attachRow, err := db.Query("SELECT id, planka_file_id FROM uploads WHERE message_id = ?", m.ID)
+		// Delete from local database
+		_, err = db.Exec("DELETE FROM uploads WHERE id = ?", fileToDelete.ID)
 		if err != nil {
-			panic(err)
+			return err
 		}
-		var filesToDelete []FileToDelete
-		for attachRow.Next() {
-			var uploadID int
-			var plankaFileID string
-			err = attachRow.Scan(&uploadID, &plankaFileID)
-			if err != nil {
-				panic(err)
-			}
-			filesToDelete = append(filesToDelete, FileToDelete{
-				ID:           uploadID,
-				PlankaFileID: plankaFileID,
-			})
-		}
-		attachRow.Close()
-
-		// Delete each attachment from Planka
-		for _, fileToDelete := range filesToDelete {
-			req, err := http.NewRequest("DELETE", os.Getenv("PLANKA_URL")+"/api/attachments/"+fileToDelete.PlankaFileID, nil)
-			if err != nil {
-				panic(err)
-			}
-			req.Header.Set("Authorization", "Bearer "+authToken)
-			client := &http.Client{}
-			resp, err := client.Do(req)
-			if err != nil {
-				panic(err)
-			}
-			resp.Body.Close()
-
-			// Delete from local database
-			_, err = db.Exec("DELETE FROM uploads WHERE id = ?", fileToDelete.ID)
-			if err != nil {
-				panic(err)
-			}
-		}
-
-		// Delete comment from local database
-		_, err = db.Exec("DELETE FROM comments WHERE message_id = ?", m.ID)
-		if err != nil {
-			panic(err)
-		}
-	} else {
-		row.Close()
 	}
+
+	// Delete comment from local database
+	_, err = db.Exec("DELETE FROM comments WHERE message_id = ?", messageID)
+	return err
 }
 
 type UpdateCardRequest struct {
@@ -317,8 +363,11 @@ type UpdateCardRequest struct {
 	Description string `json:"description,omitempty"`
 }
 
-func updateCard(cardID string, user string, name *string, description *string) {
-	authToken := getAuthToken()
+func updateCard(cardID string, user string, name *string, description *string) error {
+	authToken, err := getAuthToken()
+	if err != nil {
+		return err
+	}
 	var updateReq UpdateCardRequest
 
 	if description != nil {
@@ -330,48 +379,54 @@ func updateCard(cardID string, user string, name *string, description *string) {
 
 	body, err := json.Marshal(updateReq)
 	if err != nil {
-		panic(err)
+		return err
 	}
 
 	req, err := http.NewRequest("PATCH", os.Getenv("PLANKA_URL")+"/api/cards/"+cardID, bytes.NewBuffer(body))
+	if err != nil {
+		return err
+	}
 	req.Header.Set("Authorization", "Bearer "+authToken)
 	req.Header.Set("Content-Type", "application/json")
 	client := &http.Client{}
 	resp, err := client.Do(req)
-
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("update card %s: %w", cardID, err)
 	}
-
-	defer resp.Body.Close()
+	resp.Body.Close()
+	return nil
 }
 
 type CommentUpdate struct {
 	Text string `json:"text"`
 }
 
-func updateComment(commentID string, message *discordgo.Message, attachments string) {
-	authToken := getAuthToken()
+func updateComment(commentID string, message *discordgo.Message, attachments string) error {
+	authToken, err := getAuthToken()
+	if err != nil {
+		return err
+	}
 	comment := CommentUpdate{
 		Text: "Comment from " + message.Author.GlobalName + ": \n\n" + message.Content + attachments,
 	}
 	body, err := json.Marshal(comment)
 	if err != nil {
-		panic(err)
+		return err
 	}
 	req, err := http.NewRequest("PATCH", os.Getenv("PLANKA_URL")+"/api/comments/"+commentID, bytes.NewBuffer(body))
+	if err != nil {
+		return err
+	}
 	req.Header.Set("Authorization", "Bearer "+authToken)
 	req.Header.Set("Content-Type", "application/json")
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("update comment %s: %w", commentID, err)
 	}
+	resp.Body.Close()
 	_, err = db.Exec("UPDATE comments SET updated_at = ? WHERE comment_id = ?", message.EditedTimestamp, commentID)
-	if err != nil {
-		panic(err)
-	}
-	defer resp.Body.Close()
+	return err
 }
 
 func (b *BoardLists) findByID(boardID string, listID string) (List, bool) {
@@ -384,75 +439,68 @@ func (b *BoardLists) findByID(boardID string, listID string) (List, bool) {
 }
 
 func createThreadEvent(s *discordgo.Session, t *discordgo.MessageCreate) {
+	err := syncNewMessage(s, t)
+	if err != nil {
+		log.Printf("Failed syncing new message %s: %v", t.ID, err)
+	}
+}
+
+func syncNewMessage(s *discordgo.Session, t *discordgo.MessageCreate) error {
 	thread := t.ChannelID
 	boardID, err := getBoardID(s, thread)
 	if err != nil {
-		return
+		return nil
 	}
 	channel, err := s.Channel(thread)
 	if err != nil {
 		fmt.Println("Error getting channel: " + err.Error())
-		return
+		return nil
 	}
 	// Check if this is the first message in the thread (thread starter message)
 	// We check if there's an existing task record for this thread
-	row, _ := db.Query("SELECT planka_card_id FROM tasks WHERE thread_id = ?", channel.ID)
-	hasExistingTask := row.Next()
-	var existingCardID string
-	if hasExistingTask {
-		row.Scan(&existingCardID)
+	existingCardID, err := getThreadCardID(channel.ID)
+	if err != nil {
+		return err
 	}
-	row.Close()
 
-	if !hasExistingTask {
-		// This is the first message - create a new card
-		defaultListID := os.Getenv("ENV_" + boardID + "_BACKLOG")
-		cards := getAllCards(defaultListID)
-		cardID := createCard(boardID, defaultListID, t.Author.GlobalName, channel.Name, t.Content, channel.ID, t.ID, s)
-		sortCards(defaultListID, cards, cardID)
-
-		// Handle attachments
-		attachments := ""
-		if len(t.Attachments) > 0 {
-			attachments = "\n\nAttachments:"
-		}
-		for _, attachment := range t.Attachments {
-			uploadedAttachment := attachFile(boardID, attachment, cardID, t.ID)
-			mdType := "["
-			if strings.HasPrefix(attachment.ContentType, "image") {
-				mdType = "!["
-			}
-			attachments += "\n" + mdType + attachment.Filename + "](" + uploadedAttachment + ")"
-		}
-		updatedContent := t.Content + attachments
-		updateCard(cardID, t.Author.GlobalName, nil, &updatedContent)
-	} else if existingCardID != "" {
+	if existingCardID != "" {
 		// Card exists from migration or previous creation - this is a comment
-		createComment(boardID, t.Author.GlobalName, channel.ID, t.Message, t.Content, t.ID, t.Attachments)
-	} else {
-		// Edge case: task exists but no card ID yet (shouldn't happen normally)
-		// Treat as first message and create card
-		defaultListID := os.Getenv("ENV_" + boardID + "_BACKLOG")
-		cards := getAllCards(defaultListID)
-		cardID := createCard(boardID, defaultListID, t.Author.GlobalName, channel.Name, t.Content, channel.ID, t.ID, s)
-		sortCards(defaultListID, cards, cardID)
-
-		// Handle attachments
-		attachments := ""
-		if len(t.Attachments) > 0 {
-			attachments = "\n\nAttachments:"
-		}
-		for _, attachment := range t.Attachments {
-			uploadedAttachment := attachFile(boardID, attachment, cardID, t.ID)
-			mdType := "["
-			if strings.HasPrefix(attachment.ContentType, "image") {
-				mdType = "!["
-			}
-			attachments += "\n" + mdType + attachment.Filename + "](" + uploadedAttachment + ")"
-		}
-		updatedContent := t.Content + attachments
-		updateCard(cardID, t.Author.GlobalName, nil, &updatedContent)
+		return createComment(boardID, t.Author.GlobalName, channel.ID, t.Message, t.Content, t.ID, t.Attachments)
 	}
+
+	// First message, or a task without a card ID: create a new card
+	defaultListID := os.Getenv("ENV_" + boardID + "_BACKLOG")
+	cards, err := getAllCards(defaultListID)
+	if err != nil {
+		return err
+	}
+	cardID, err := createCard(boardID, defaultListID, t.Author.GlobalName, channel.Name, t.Content, channel.ID, t.ID, s)
+	if err != nil {
+		return err
+	}
+	err = sortCards(defaultListID, cards, cardID)
+	if err != nil {
+		return err
+	}
+
+	// Handle attachments
+	attachments := ""
+	if len(t.Attachments) > 0 {
+		attachments = "\n\nAttachments:"
+	}
+	for _, attachment := range t.Attachments {
+		uploadedAttachment, err := attachFile(boardID, attachment, cardID, t.ID)
+		if err != nil {
+			return err
+		}
+		mdType := "["
+		if strings.HasPrefix(attachment.ContentType, "image") {
+			mdType = "!["
+		}
+		attachments += "\n" + mdType + attachment.Filename + "](" + uploadedAttachment + ")"
+	}
+	updatedContent := t.Content + attachments
+	return updateCard(cardID, t.Author.GlobalName, nil, &updatedContent)
 }
 
 type AttachmentResponse struct {
@@ -465,94 +513,101 @@ type AttachmentResponse struct {
 	} `json:"item"`
 }
 
-func attachFile(boardID string, attachment *discordgo.MessageAttachment, cardID string, messageID string) string {
-	row, err := db.Query("SELECT file_url FROM uploads WHERE message_id = ? AND file_id = ? AND planka_card_id = ?", messageID, attachment.ID, cardID)
-	if err != nil {
-		panic(err)
+func attachFile(boardID string, attachment *discordgo.MessageAttachment, cardID string, messageID string) (string, error) {
+	var fileURL string
+	err := db.QueryRow("SELECT file_url FROM uploads WHERE message_id = ? AND file_id = ? AND planka_card_id = ?", messageID, attachment.ID, cardID).Scan(&fileURL)
+	if err == nil {
+		return fileURL, nil
 	}
-	if row.Next() {
-		var fileURL string
-		err = row.Scan(&fileURL)
-		if err != nil {
-			panic(err)
-		}
-		row.Close()
-		return fileURL
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
 	}
-	row.Close()
 
 	fileRequest, err := http.Get(attachment.URL)
 	if err != nil {
-		panic(err)
+		return "", fmt.Errorf("download attachment %s: %w", attachment.ID, err)
 	}
+	defer fileRequest.Body.Close()
 	file, err := io.ReadAll(fileRequest.Body)
 	if err != nil {
-		panic(err)
+		return "", fmt.Errorf("download attachment %s: %w", attachment.ID, err)
 	}
 
-	authToken := getAuthToken()
+	authToken, err := getAuthToken()
+	if err != nil {
+		return "", err
+	}
 	formData := new(bytes.Buffer)
 	writer := multipart.NewWriter(formData)
 
 	// Add type and name fields first
 	err = writer.WriteField("type", "file")
 	if err != nil {
-		panic(err)
+		return "", err
 	}
 
 	err = writer.WriteField("name", attachment.Filename)
 	if err != nil {
-		panic(err)
+		return "", err
 	}
 
 	// Then add the file
 	part, err := writer.CreateFormFile("file", attachment.Filename)
 	if err != nil {
-		panic(err)
+		return "", err
 	}
 	_, err = part.Write(file)
 	if err != nil {
-		panic(err)
+		return "", err
 	}
 
 	err = writer.Close()
 	if err != nil {
-		panic(err)
+		return "", err
 	}
 
 	req, err := http.NewRequest("POST", os.Getenv("PLANKA_URL")+"/api/cards/"+cardID+"/attachments", formData)
+	if err != nil {
+		return "", err
+	}
 	req.Header.Set("Authorization", "Bearer "+authToken)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
-		panic(err)
+		return "", fmt.Errorf("upload attachment %s: %w", attachment.ID, err)
 	}
+	defer resp.Body.Close()
 
 	var attachmentResponse AttachmentResponse
 	err = json.NewDecoder(resp.Body).Decode(&attachmentResponse)
 	if err != nil {
-		panic(err)
+		return "", fmt.Errorf("decode uploaded attachment %s: %w", attachment.ID, err)
 	}
-	defer resp.Body.Close()
 
-	fileURL := os.Getenv("PLANKA_URL") + attachmentResponse.Item.Data.URL
+	fileURL = os.Getenv("PLANKA_URL") + attachmentResponse.Item.Data.URL
 	_, err = db.Exec("INSERT INTO uploads (message_id, file_id, planka_file_id, file_url, planka_card_id) VALUES (?, ?, ?, ?, ?)",
 		messageID, attachment.ID, attachmentResponse.Item.ID, fileURL, cardID)
 	if err != nil {
-		panic(err)
+		return "", err
 	}
-	return fileURL
+	return fileURL, nil
 }
 
 type FileToDelete struct {
-	ID            int
-	PlankaFileID  string
+	ID           int
+	PlankaFileID string
 }
 
-func deleteUnusedAttachments(attachments []*discordgo.MessageAttachment, cardID string, messageID string) {
-	authToken := getAuthToken()
+func deleteUnusedAttachments(attachments []*discordgo.MessageAttachment, cardID string, messageID string) error {
+	authToken, err := getAuthToken()
+	if err != nil {
+		return err
+	}
 	row, err := db.Query("SELECT id, planka_file_id, file_id FROM uploads WHERE planka_card_id = ? AND message_id = ?", cardID, messageID)
+	if err != nil {
+		return err
+	}
 	var filesToDelete []FileToDelete
 OUTER:
 	for row.Next() {
@@ -561,7 +616,8 @@ OUTER:
 		var fileID string
 		err = row.Scan(&uploadID, &plankaFileID, &fileID)
 		if err != nil {
-			panic(err)
+			row.Close()
+			return err
 		}
 		for _, attachment := range attachments {
 			if attachment.ID == fileID {
@@ -577,104 +633,121 @@ OUTER:
 	row.Close()
 	for _, fileToDelete := range filesToDelete {
 		req, err := http.NewRequest("DELETE", os.Getenv("PLANKA_URL")+"/api/attachments/"+fileToDelete.PlankaFileID, nil)
+		if err != nil {
+			return err
+		}
 		req.Header.Set("Authorization", "Bearer "+authToken)
 		req.Header.Set("Content-Type", "application/json")
 		client := &http.Client{}
-		_, err = client.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
-			panic(err)
+			return fmt.Errorf("delete attachment %s: %w", fileToDelete.PlankaFileID, err)
 		}
+		resp.Body.Close()
 		_, err = db.Exec("DELETE FROM uploads WHERE id = ?", fileToDelete.ID)
 		if err != nil {
-			panic(err)
+			return err
 		}
 	}
+	return nil
 }
 
 type CreateCardRequest struct {
-	Type        string `json:"type"`
-	Position    float64    `json:"position"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	Type        string  `json:"type"`
+	Position    float64 `json:"position"`
+	Name        string  `json:"name"`
+	Description string  `json:"description"`
 }
 
 type CardResponse struct {
 	Item struct {
-		ID       string `json:"id"`
-		Position float64    `json:"position"`
-		Name     string `json:"name"`
-		ListID   string `json:"listId"`
+		ID       string  `json:"id"`
+		Position float64 `json:"position"`
+		Name     string  `json:"name"`
+		ListID   string  `json:"listId"`
 	} `json:"item"`
 }
 
 type CardItem struct {
-	ID       string `json:"id"`
-	Position float64    `json:"position"`
-	Name     string `json:"name"`
-  ListChangedAt string `json:"listChangedAt"` 
+	ID            string  `json:"id"`
+	Position      float64 `json:"position"`
+	Name          string  `json:"name"`
+	ListChangedAt string  `json:"listChangedAt"`
 }
 
 type CardsListResponse struct {
 	Items []CardItem `json:"items"`
 }
 
-func getAllCards(listID string) []CardItem {
-  var cardItems []CardItem
-  var lastCardResponse []CardItem = getCards(listID, nil)
-  cardItems = append(cardItems, lastCardResponse...)
-  var paginationData PaginationData = PaginationData{}
-  
-  for len(lastCardResponse) == 50 {
-    paginationData.Id = lastCardResponse[len(lastCardResponse)-1].ID
-    paginationData.ListChangedAt = lastCardResponse[len(lastCardResponse)-1].ListChangedAt
-    lastCardResponse = getCards(listID, &paginationData)
-    cardItems = append(cardItems, lastCardResponse...)
-  }
+func getAllCards(listID string) ([]CardItem, error) {
+	var cardItems []CardItem
+	lastCardResponse, err := getCards(listID, nil)
+	if err != nil {
+		return nil, err
+	}
+	cardItems = append(cardItems, lastCardResponse...)
+	var paginationData PaginationData = PaginationData{}
+
+	for len(lastCardResponse) == 50 {
+		paginationData.Id = lastCardResponse[len(lastCardResponse)-1].ID
+		paginationData.ListChangedAt = lastCardResponse[len(lastCardResponse)-1].ListChangedAt
+		lastCardResponse, err = getCards(listID, &paginationData)
+		if err != nil {
+			return nil, err
+		}
+		cardItems = append(cardItems, lastCardResponse...)
+	}
 	// Sort by position
 
 	sort.Slice(cardItems, func(i, j int) bool {
 		return cardItems[i].Position < cardItems[j].Position
 	})
 
-  return cardItems
+	return cardItems, nil
 }
 
 type PaginationData struct {
-  ListChangedAt string
-  Id string 
+	ListChangedAt string
+	Id            string
 }
 
-func getCards(listID string, paginationData *PaginationData) []CardItem {
-	authToken := getAuthToken()
-  q := url.Values{}
-  if paginationData != nil {
-    q.Set("before[listChangedAt]", paginationData.ListChangedAt)
-    q.Set("before[id]", paginationData.Id)
-  }
-
-	req, err := http.NewRequest("GET", os.Getenv("PLANKA_URL")+"/api/lists/"+listID+"/cards?" + q.Encode(), nil)
+func getCards(listID string, paginationData *PaginationData) ([]CardItem, error) {
+	authToken, err := getAuthToken()
 	if err != nil {
-		panic(err)
+		return nil, err
+	}
+	q := url.Values{}
+	if paginationData != nil {
+		q.Set("before[listChangedAt]", paginationData.ListChangedAt)
+		q.Set("before[id]", paginationData.Id)
+	}
+
+	req, err := http.NewRequest("GET", os.Getenv("PLANKA_URL")+"/api/lists/"+listID+"/cards?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+authToken)
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("get cards of list %s: %w", listID, err)
 	}
+	defer resp.Body.Close()
 
 	var cardsResponse CardsListResponse
 	err = json.NewDecoder(resp.Body).Decode(&cardsResponse)
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("decode cards of list %s: %w", listID, err)
 	}
 
-
-	return cardsResponse.Items
+	return cardsResponse.Items, nil
 }
 
-func createCard(boardID string, listID string, user string, title string, description string, threadID string, messageID string, discord *discordgo.Session) string {
-	authToken := getAuthToken()
+func createCard(boardID string, listID string, user string, title string, description string, threadID string, messageID string, discord *discordgo.Session) (string, error) {
+	authToken, err := getAuthToken()
+	if err != nil {
+		return "", err
+	}
 
 	card := CreateCardRequest{
 		Type:        "project",
@@ -685,36 +758,39 @@ func createCard(boardID string, listID string, user string, title string, descri
 
 	body, err := json.Marshal(card)
 	if err != nil {
-		panic(err)
+		return "", err
 	}
 
 	req, err := http.NewRequest("POST", os.Getenv("PLANKA_URL")+"/api/lists/"+listID+"/cards", bytes.NewBuffer(body))
+	if err != nil {
+		return "", err
+	}
 	req.Header.Set("Authorization", "Bearer "+authToken)
 	req.Header.Set("Content-Type", "application/json")
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
-		panic(err)
+		return "", fmt.Errorf("create card: %w", err)
 	}
 	defer resp.Body.Close()
 
 	var cardResponse CardResponse
 	err = json.NewDecoder(resp.Body).Decode(&cardResponse)
 	if err != nil {
-		panic(err)
+		return "", fmt.Errorf("decode created card: %w", err)
 	}
 
 	_, err = db.Exec("INSERT INTO tasks (thread_id, planka_card_id, planka_list_id, planka_board_id, message_id) VALUES (?, ?, ?, ?, ?)",
 		threadID, cardResponse.Item.ID, listID, boardID, messageID)
 	if err != nil {
-		panic(err)
+		return "", fmt.Errorf("save task for card %s: %w", cardResponse.Item.ID, err)
 	}
 
-  discord.ChannelMessageSend(threadID, "Created a new task in Planka: [" +cardResponse.Item.Name + "](<" + os.Getenv("PLANKA_URL") + "/cards/" + cardResponse.Item.ID + ">)")
+	discord.ChannelMessageSend(threadID, "Created a new task in Planka: ["+cardResponse.Item.Name+"](<"+os.Getenv("PLANKA_URL")+"/cards/"+cardResponse.Item.ID+">)")
 
-  // go initializeTaskForAI(cardResponse.Item.ID, boardID, threadID, title, description, discord)
-  
-	return cardResponse.Item.ID
+	// go initializeTaskForAI(cardResponse.Item.ID, boardID, threadID, title, description, discord)
+
+	return cardResponse.Item.ID, nil
 }
 
 type CommentCreate struct {
@@ -727,28 +803,24 @@ type CommentCreateResponse struct {
 	} `json:"item"`
 }
 
-func createComment(boardID string, user string, threadID string, message *discordgo.Message, content string, messageID string, attachments []*discordgo.MessageAttachment) {
-	row, err := db.Query("SELECT planka_card_id FROM tasks WHERE thread_id = ?", threadID)
+func createComment(boardID string, user string, threadID string, message *discordgo.Message, content string, messageID string, attachments []*discordgo.MessageAttachment) error {
+	cardID, err := getThreadCardID(threadID)
 	if err != nil {
-		panic(err)
+		return err
 	}
-	if !row.Next() {
-		row.Close()
-		return
+	if cardID == "" {
+		return nil
 	}
-	var cardID string
-	err = row.Scan(&cardID)
-	if err != nil {
-		panic(err)
-	}
-	row.Close()
 
 	attachmentsMessage := ""
 	if len(attachments) > 0 {
 		attachmentsMessage = "\n\nAttachments:"
 	}
 	for _, attachment := range attachments {
-		uploadedAttachment := attachFile(boardID, attachment, cardID, messageID)
+		uploadedAttachment, err := attachFile(boardID, attachment, cardID, messageID)
+		if err != nil {
+			return err
+		}
 		mdType := "["
 		if strings.HasPrefix(attachment.ContentType, "image") {
 			mdType = "!["
@@ -756,50 +828,54 @@ func createComment(boardID string, user string, threadID string, message *discor
 		attachmentsMessage += "\n" + mdType + attachment.Filename + "](" + uploadedAttachment + ")"
 	}
 
-	authToken := getAuthToken()
+	authToken, err := getAuthToken()
+	if err != nil {
+		return err
+	}
 	comment := CommentCreate{
 		Text: "Comment from " + user + ": \n\n" + content + attachmentsMessage,
 	}
 	body, err := json.Marshal(comment)
 	if err != nil {
-		panic(err)
+		return err
 	}
 
 	req, err := http.NewRequest("POST", os.Getenv("PLANKA_URL")+"/api/cards/"+cardID+"/comments", bytes.NewBuffer(body))
+	if err != nil {
+		return err
+	}
 	req.Header.Set("Authorization", "Bearer "+authToken)
 	req.Header.Set("Content-Type", "application/json")
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("create comment on card %s: %w", cardID, err)
 	}
+	defer resp.Body.Close()
 
 	var commentResponse CommentCreateResponse
 	err = json.NewDecoder(resp.Body).Decode(&commentResponse)
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("decode created comment on card %s: %w", cardID, err)
 	}
 
 	messageID64, err := strconv.ParseInt(message.ID, 10, 64)
 	if err != nil {
-		panic(err)
+		return err
 	}
 	timestamp := messageID64 >> 22
 	timestamp = timestamp + 1420070400000
 
 	_, err = db.Exec("INSERT INTO comments (message_id, comment_id, planka_card_id, updated_at) VALUES (?, ?, ?, ?)",
 		message.ID, commentResponse.Item.ID, cardID, timestamp)
-	if err != nil {
-		panic(err)
-	}
-	defer resp.Body.Close()
+	return err
 }
 
-func sortCards(listID string, cards []CardItem, newCardID string) {
+func sortCards(listID string, cards []CardItem, newCardID string) error {
 	// In Planka, we update the position of the new card to be at the top
 	// Get the smallest position
 	if len(cards) == 0 {
-		return
+		return nil
 	}
 
 	minPosition := cards[0].Position
@@ -808,24 +884,31 @@ func sortCards(listID string, cards []CardItem, newCardID string) {
 		newPosition = 1
 	}
 
-	authToken := getAuthToken()
+	authToken, err := getAuthToken()
+	if err != nil {
+		return err
+	}
 	updateReq := map[string]interface{}{
 		"position": newPosition,
 	}
 	body, err := json.Marshal(updateReq)
 	if err != nil {
-		panic(err)
+		return err
 	}
 
 	req, err := http.NewRequest("PATCH", os.Getenv("PLANKA_URL")+"/api/cards/"+newCardID, bytes.NewBuffer(body))
+	if err != nil {
+		return err
+	}
 	req.Header.Set("Authorization", "Bearer "+authToken)
 	req.Header.Set("Content-Type", "application/json")
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("move card %s to the top: %w", newCardID, err)
 	}
-	defer resp.Body.Close()
+	resp.Body.Close()
+	return nil
 }
 
 type LoginRequest struct {
@@ -895,9 +978,9 @@ func initializeDB() *sql.DB {
 var authToken string
 var authExpires int64
 
-func getAuthToken() string {
+func getAuthToken() (string, error) {
 	if authToken != "" && authExpires > time.Now().Unix() {
-		return authToken
+		return authToken, nil
 	}
 
 	plankaURL := os.Getenv("PLANKA_URL")
@@ -908,33 +991,36 @@ func getAuthToken() string {
 
 	body, err := json.Marshal(login)
 	if err != nil {
-		panic(err)
+		return "", err
 	}
 
 	resp, err := http.Post(plankaURL+"/api/access-tokens", "application/json", bytes.NewBuffer(body))
 	if err != nil {
-		panic(err)
+		return "", fmt.Errorf("log in to Planka: %w", err)
 	}
 	defer resp.Body.Close()
 
 	var loginResp LoginResponse
 	err = json.NewDecoder(resp.Body).Decode(&loginResp)
 	if err != nil {
-		panic(err)
+		return "", fmt.Errorf("decode Planka login response: %w", err)
 	}
 
 	authToken = loginResp.Item
 	// Planka tokens typically last 24 hours, set expiry to 23 hours to be safe
 	authExpires = time.Now().Add(time.Hour * 23).Unix()
 
-	return authToken
+	return authToken, nil
 }
 
 func checkStatuses(discord *discordgo.Session) {
 	for range time.Tick(time.Minute * 1) {
 		for boardID, lists := range boardLists {
 			for _, list := range lists {
-				checkCardList(boardID, list.ID, list.Name, discord)
+				err := checkCardList(boardID, list.ID, list.Name, discord)
+				if err != nil {
+					log.Printf("Failed checking list %s (%s) on board %s: %v", list.Name, list.ID, boardID, err)
+				}
 			}
 		}
 	}
@@ -954,64 +1040,95 @@ type CardDetailsResponse struct {
 	} `json:"item"`
 }
 
-func getCard(cardID string) CardDetailsResponse {
-	authToken := getAuthToken()
+func getCard(cardID string) (CardDetailsResponse, error) {
+	var cardResponse CardDetailsResponse
+	authToken, err := getAuthToken()
+	if err != nil {
+		return cardResponse, err
+	}
 	req, err := http.NewRequest("GET", os.Getenv("PLANKA_URL")+"/api/cards/"+cardID, nil)
+	if err != nil {
+		return cardResponse, err
+	}
 	req.Header.Set("Authorization", "Bearer "+authToken)
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
-		panic(err)
+		return cardResponse, fmt.Errorf("get card %s: %w", cardID, err)
 	}
 	defer resp.Body.Close()
 
-	var cardResponse CardDetailsResponse
 	err = json.NewDecoder(resp.Body).Decode(&cardResponse)
 	if err != nil {
-		panic(err)
+		return cardResponse, fmt.Errorf("decode card %s: %w", cardID, err)
 	}
-	return cardResponse
+	return cardResponse, nil
 }
 
-func checkCardList(boardID string, listID string, listName string, discord *discordgo.Session) {
-	cards := getAllCards(listID)
-	row, err := db.Query("SELECT planka_card_id, thread_id FROM tasks WHERE planka_list_id = ?", listID)
+type TrackedTask struct {
+	CardID   string
+	ThreadID string
+}
+
+func getTrackedTasks(listID string) ([]TrackedTask, error) {
+	rows, err := db.Query("SELECT planka_card_id, thread_id FROM tasks WHERE planka_list_id = ?", listID)
 	if err != nil {
-		panic(err)
+		return nil, err
+	}
+	defer rows.Close()
+
+	var trackedTasks []TrackedTask
+	for rows.Next() {
+		var task TrackedTask
+		err = rows.Scan(&task.CardID, &task.ThreadID)
+		if err != nil {
+			return nil, err
+		}
+		trackedTasks = append(trackedTasks, task)
+	}
+	return trackedTasks, rows.Err()
+}
+
+func checkCardList(boardID string, listID string, listName string, discord *discordgo.Session) error {
+	cards, err := getAllCards(listID)
+	if err != nil {
+		return err
+	}
+	trackedTasks, err := getTrackedTasks(listID)
+	if err != nil {
+		return fmt.Errorf("read tasks: %w", err)
 	}
 	var statusUpdate []StatusUpdate
 OUTER:
-	for row.Next() {
-		var cardID string
-		var threadID string
-		err = row.Scan(&cardID, &threadID)
-		if err != nil {
-			panic(err)
-		}
+	for _, task := range trackedTasks {
 		for _, card := range cards {
-			if card.ID == cardID {
+			if card.ID == task.CardID {
 				continue OUTER
 			}
 		}
 		// Card moved to different list
-		card := getCard(cardID)
+		card, err := getCard(task.CardID)
+		if err != nil {
+			log.Printf("Failed checking card %s: %v", task.CardID, err)
+			continue
+		}
 		list, found := boardLists.findByID(boardID, card.Item.ListID)
 		if !found {
 			continue
 		}
 		statusUpdate = append(statusUpdate, StatusUpdate{
-			CardID:   cardID,
-			ThreadID: threadID,
+			CardID:   task.CardID,
+			ThreadID: task.ThreadID,
 			List:     list,
 		})
 	}
-	row.Close()
 
 	for _, update := range statusUpdate {
 		discord.ChannelMessageSend(update.ThreadID, "Task status has been updated to \""+update.List.Name+"\"")
 		_, err = db.Exec("UPDATE tasks SET planka_list_id = ? WHERE planka_card_id = ?", update.List.ID, update.CardID)
 		if err != nil {
-			panic(err)
+			log.Printf("Failed saving status of card %s: %v", update.CardID, err)
+			continue
 		}
 
 		if update.List.Name == "Completed" {
@@ -1021,48 +1138,48 @@ OUTER:
 			}
 			_, err = discord.ChannelEdit(update.ThreadID, edit)
 			if err != nil {
-        var restError *discordgo.RESTError
-        if errors.As(err, &restError) {
-          if restError.Message.Message == "Unknown Channel" {
-            _, err = db.Exec("DELETE FROM tasks WHERE planka_card_id = ?", update.CardID)
-            if err != nil {
-              panic(err)
-            }
-            continue
-          }
-        }
-        fmt.Printf("Failed updating thread: %s\n", update.ThreadID)
-        panic(err)
+				var restError *discordgo.RESTError
+				if errors.As(err, &restError) {
+					if restError.Message != nil && restError.Message.Message == "Unknown Channel" {
+						_, err = db.Exec("DELETE FROM tasks WHERE planka_card_id = ?", update.CardID)
+						if err != nil {
+							log.Printf("Failed deleting task of card %s: %v", update.CardID, err)
+						}
+						continue
+					}
+				}
+				log.Printf("Failed updating thread %s: %v", update.ThreadID, err)
 			}
 		}
 	}
+	return nil
 }
 
 type AIResponse struct {
-  Message *string `json:"message,omitempty"`
-  ErrorMessage *string `json:"error,omitempty"`
-  Url *string `json:"url,omitempty"`
+	Message      *string `json:"message,omitempty"`
+	ErrorMessage *string `json:"error,omitempty"`
+	Url          *string `json:"url,omitempty"`
 }
 
-func initializeTaskForAI (taskId string, boardId string, threadId string, title string, description string, discord *discordgo.Session ) {
-  aiAssistantEndpoint := os.Getenv("AI_AGENT_ENDPOINT");
-  if aiAssistantEndpoint == "" {
-    return
-  }
-  
-  body, err := json.Marshal(map[string]string{
-    "task_id": taskId,
-    "board_id": boardId,
-    "title": title,
-    "description": description,
-  })
+func initializeTaskForAI(taskId string, boardId string, threadId string, title string, description string, discord *discordgo.Session) {
+	aiAssistantEndpoint := os.Getenv("AI_AGENT_ENDPOINT")
+	if aiAssistantEndpoint == "" {
+		return
+	}
+
+	body, err := json.Marshal(map[string]string{
+		"task_id":     taskId,
+		"board_id":    boardId,
+		"title":       title,
+		"description": description,
+	})
 	if err != nil {
-    return
+		return
 	}
 
 	req, err := http.NewRequest("POST", aiAssistantEndpoint, bytes.NewBuffer(body))
 	if err != nil {
-    return
+		return
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-api-token", os.Getenv("AI_AGENT_API_TOKEN"))
@@ -1070,7 +1187,7 @@ func initializeTaskForAI (taskId string, boardId string, threadId string, title 
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
-    return
+		return
 	}
 	defer resp.Body.Close()
 
@@ -1082,18 +1199,18 @@ func initializeTaskForAI (taskId string, boardId string, threadId string, title 
 
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
-    return
+		return
 	}
 	var response AIResponse
 	err = json.Unmarshal(bodyBytes, &response)
 	if err != nil {
 		fmt.Printf("Failed to parse JSON response: %v\n", err)
-    return
+		return
 	}
-  if response.ErrorMessage != nil {
-    println(*response.ErrorMessage)
-  }
-  if response.Message != nil && *response.Message == "success" {
-    discord.ChannelMessageSend(threadId, "The AI assistant has prepared a PR for this task: "+*response.Url)
-  }
+	if response.ErrorMessage != nil {
+		println(*response.ErrorMessage)
+	}
+	if response.Message != nil && *response.Message == "success" {
+		discord.ChannelMessageSend(threadId, "The AI assistant has prepared a PR for this task: "+*response.Url)
+	}
 }
