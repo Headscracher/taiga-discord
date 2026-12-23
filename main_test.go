@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/bwmarrin/discordgo"
 )
 
 const testBoardID = "board-1"
@@ -121,6 +123,37 @@ func TestCheckCardListSkipsCardThatFailsToLoad(t *testing.T) {
 	}
 	if cardRequests.Load() != 2 {
 		t.Fatalf("expected both cards to be checked, got %d requests", cardRequests.Load())
+	}
+	assertDatabaseUsable(t)
+}
+
+func TestCreateCommentReturnsErrorOnPlankaBadGateway(t *testing.T) {
+	setupTestDB(t)
+	setupPlanka(t, func(w http.ResponseWriter, r *http.Request) {
+		writeBadGateway(w)
+	})
+	insertTask(t, "card-1", "list-backlog")
+	message := &discordgo.Message{ID: "1100000000000000000", Content: "A reply"}
+
+	err := createComment(testBoardID, "Tester", "thread-card-1", message, message.Content, message.ID, nil)
+	if err == nil {
+		t.Fatal("expected an error for a 502 HTML page")
+	}
+	assertDatabaseUsable(t)
+}
+
+func TestDeleteSyncedCommentReturnsErrorWhenPlankaIsDown(t *testing.T) {
+	setupTestDB(t)
+	server := setupPlanka(t, func(w http.ResponseWriter, r *http.Request) {})
+	server.Close()
+	_, err := db.Exec("INSERT INTO comments (message_id, comment_id, planka_card_id) VALUES (?, ?, ?)", "message-1", "comment-1", "card-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = deleteSyncedComment("message-1")
+	if err == nil {
+		t.Fatal("expected an error for a refused connection")
 	}
 	assertDatabaseUsable(t)
 }
