@@ -44,7 +44,7 @@ func main() {
 	boards := strings.Split(os.Getenv("PLANKA_BOARDS"), ",")
 	for _, board := range boards {
 		boardID := strings.TrimSpace(board)
-		channelID := os.Getenv( "ENV_" + boardID + "_CHANNEL_ID")
+		channelID := os.Getenv("ENV_" + boardID + "_CHANNEL_ID")
 		channelBoards[channelID] = boardID
 
 		var lists []List
@@ -546,8 +546,8 @@ func attachFile(boardID string, attachment *discordgo.MessageAttachment, cardID 
 }
 
 type FileToDelete struct {
-	ID            int
-	PlankaFileID  string
+	ID           int
+	PlankaFileID string
 }
 
 func deleteUnusedAttachments(attachments []*discordgo.MessageAttachment, cardID string, messageID string) {
@@ -592,26 +592,26 @@ OUTER:
 }
 
 type CreateCardRequest struct {
-	Type        string `json:"type"`
-	Position    float64    `json:"position"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	Type        string  `json:"type"`
+	Position    float64 `json:"position"`
+	Name        string  `json:"name"`
+	Description string  `json:"description"`
 }
 
 type CardResponse struct {
 	Item struct {
-		ID       string `json:"id"`
-		Position float64    `json:"position"`
-		Name     string `json:"name"`
-		ListID   string `json:"listId"`
+		ID       string  `json:"id"`
+		Position float64 `json:"position"`
+		Name     string  `json:"name"`
+		ListID   string  `json:"listId"`
 	} `json:"item"`
 }
 
 type CardItem struct {
-	ID       string `json:"id"`
-	Position float64    `json:"position"`
-	Name     string `json:"name"`
-  ListChangedAt string `json:"listChangedAt"` 
+	ID            string  `json:"id"`
+	Position      float64 `json:"position"`
+	Name          string  `json:"name"`
+	ListChangedAt string  `json:"listChangedAt"`
 }
 
 type CardsListResponse struct {
@@ -619,40 +619,40 @@ type CardsListResponse struct {
 }
 
 func getAllCards(listID string) []CardItem {
-  var cardItems []CardItem
-  var lastCardResponse []CardItem = getCards(listID, nil)
-  cardItems = append(cardItems, lastCardResponse...)
-  var paginationData PaginationData = PaginationData{}
-  
-  for len(lastCardResponse) == 50 {
-    paginationData.Id = lastCardResponse[len(lastCardResponse)-1].ID
-    paginationData.ListChangedAt = lastCardResponse[len(lastCardResponse)-1].ListChangedAt
-    lastCardResponse = getCards(listID, &paginationData)
-    cardItems = append(cardItems, lastCardResponse...)
-  }
+	var cardItems []CardItem
+	var lastCardResponse []CardItem = getCards(listID, nil)
+	cardItems = append(cardItems, lastCardResponse...)
+	var paginationData PaginationData = PaginationData{}
+
+	for len(lastCardResponse) == 50 {
+		paginationData.Id = lastCardResponse[len(lastCardResponse)-1].ID
+		paginationData.ListChangedAt = lastCardResponse[len(lastCardResponse)-1].ListChangedAt
+		lastCardResponse = getCards(listID, &paginationData)
+		cardItems = append(cardItems, lastCardResponse...)
+	}
 	// Sort by position
 
 	sort.Slice(cardItems, func(i, j int) bool {
 		return cardItems[i].Position < cardItems[j].Position
 	})
 
-  return cardItems
+	return cardItems
 }
 
 type PaginationData struct {
-  ListChangedAt string
-  Id string 
+	ListChangedAt string
+	Id            string
 }
 
 func getCards(listID string, paginationData *PaginationData) []CardItem {
 	authToken := getAuthToken()
-  q := url.Values{}
-  if paginationData != nil {
-    q.Set("before[listChangedAt]", paginationData.ListChangedAt)
-    q.Set("before[id]", paginationData.Id)
-  }
+	q := url.Values{}
+	if paginationData != nil {
+		q.Set("before[listChangedAt]", paginationData.ListChangedAt)
+		q.Set("before[id]", paginationData.Id)
+	}
 
-	req, err := http.NewRequest("GET", os.Getenv("PLANKA_URL")+"/api/lists/"+listID+"/cards?" + q.Encode(), nil)
+	req, err := http.NewRequest("GET", os.Getenv("PLANKA_URL")+"/api/lists/"+listID+"/cards?"+q.Encode(), nil)
 	if err != nil {
 		panic(err)
 	}
@@ -668,7 +668,6 @@ func getCards(listID string, paginationData *PaginationData) []CardItem {
 	if err != nil {
 		panic(err)
 	}
-
 
 	return cardsResponse.Items
 }
@@ -710,10 +709,10 @@ func createCard(boardID string, listID string, user string, title string, descri
 		panic(err)
 	}
 
-  discord.ChannelMessageSend(threadID, "Created a new task in Planka: [" +cardResponse.Item.Name + "](<" + os.Getenv("PLANKA_URL") + "/cards/" + cardResponse.Item.ID + ">)")
+	discord.ChannelMessageSend(threadID, "Created a new task in Planka: ["+cardResponse.Item.Name+"](<"+os.Getenv("PLANKA_URL")+"/cards/"+cardResponse.Item.ID+">)")
 
-  // go initializeTaskForAI(cardResponse.Item.ID, boardID, threadID, title, description, discord)
-  
+	// go initializeTaskForAI(cardResponse.Item.ID, boardID, threadID, title, description, discord)
+
 	return cardResponse.Item.ID
 }
 
@@ -1021,48 +1020,48 @@ OUTER:
 			}
 			_, err = discord.ChannelEdit(update.ThreadID, edit)
 			if err != nil {
-        var restError *discordgo.RESTError
-        if errors.As(err, &restError) {
-          if restError.Message.Message == "Unknown Channel" {
-            _, err = db.Exec("DELETE FROM tasks WHERE planka_card_id = ?", update.CardID)
-            if err != nil {
-              panic(err)
-            }
-            continue
-          }
-        }
-        fmt.Printf("Failed updating thread: %s\n", update.ThreadID)
-        panic(err)
+				var restError *discordgo.RESTError
+				if errors.As(err, &restError) {
+					if restError.Message.Message == "Unknown Channel" {
+						_, err = db.Exec("DELETE FROM tasks WHERE planka_card_id = ?", update.CardID)
+						if err != nil {
+							panic(err)
+						}
+						continue
+					}
+				}
+				fmt.Printf("Failed updating thread: %s\n", update.ThreadID)
+				panic(err)
 			}
 		}
 	}
 }
 
 type AIResponse struct {
-  Message *string `json:"message,omitempty"`
-  ErrorMessage *string `json:"error,omitempty"`
-  Url *string `json:"url,omitempty"`
+	Message      *string `json:"message,omitempty"`
+	ErrorMessage *string `json:"error,omitempty"`
+	Url          *string `json:"url,omitempty"`
 }
 
-func initializeTaskForAI (taskId string, boardId string, threadId string, title string, description string, discord *discordgo.Session ) {
-  aiAssistantEndpoint := os.Getenv("AI_AGENT_ENDPOINT");
-  if aiAssistantEndpoint == "" {
-    return
-  }
-  
-  body, err := json.Marshal(map[string]string{
-    "task_id": taskId,
-    "board_id": boardId,
-    "title": title,
-    "description": description,
-  })
+func initializeTaskForAI(taskId string, boardId string, threadId string, title string, description string, discord *discordgo.Session) {
+	aiAssistantEndpoint := os.Getenv("AI_AGENT_ENDPOINT")
+	if aiAssistantEndpoint == "" {
+		return
+	}
+
+	body, err := json.Marshal(map[string]string{
+		"task_id":     taskId,
+		"board_id":    boardId,
+		"title":       title,
+		"description": description,
+	})
 	if err != nil {
-    return
+		return
 	}
 
 	req, err := http.NewRequest("POST", aiAssistantEndpoint, bytes.NewBuffer(body))
 	if err != nil {
-    return
+		return
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-api-token", os.Getenv("AI_AGENT_API_TOKEN"))
@@ -1070,7 +1069,7 @@ func initializeTaskForAI (taskId string, boardId string, threadId string, title 
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
-    return
+		return
 	}
 	defer resp.Body.Close()
 
@@ -1082,18 +1081,18 @@ func initializeTaskForAI (taskId string, boardId string, threadId string, title 
 
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
-    return
+		return
 	}
 	var response AIResponse
 	err = json.Unmarshal(bodyBytes, &response)
 	if err != nil {
 		fmt.Printf("Failed to parse JSON response: %v\n", err)
-    return
+		return
 	}
-  if response.ErrorMessage != nil {
-    println(*response.ErrorMessage)
-  }
-  if response.Message != nil && *response.Message == "success" {
-    discord.ChannelMessageSend(threadId, "The AI assistant has prepared a PR for this task: "+*response.Url)
-  }
+	if response.ErrorMessage != nil {
+		println(*response.ErrorMessage)
+	}
+	if response.Message != nil && *response.Message == "success" {
+		discord.ChannelMessageSend(threadId, "The AI assistant has prepared a PR for this task: "+*response.Url)
+	}
 }
