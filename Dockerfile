@@ -1,4 +1,4 @@
-FROM golang:1.27.0-bookworm
+FROM golang:1.27.5-bookworm
 
 # Set the working directory
 WORKDIR /app
